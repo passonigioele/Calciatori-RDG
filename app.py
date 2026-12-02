@@ -4,6 +4,8 @@ import os
 import numpy as np
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 import matplotlib.pyplot as plt
 from st_aggrid import AgGrid, GridOptionsBuilder
@@ -872,7 +874,526 @@ def render_team_generator(stats):
 
 
 # ---------------------------------------------------------------------------
-# Tabs: 2027 Season, 2026 Season, All Time, Team Generator
+# Player stats tab
+# ---------------------------------------------------------------------------
+MIN_TOGETHER = 3        # teammate / opponent charts: at least this many games together
+MIN_ABSENT_GAMES = 5    # "without him" win %: at least this many teammate-games
+MIN_RATED_KDE = 4       # smooth rating curve only with at least this many ratings (raise to 5+ as more ratings are recorded)
+RATING_BW = 0.5         # fixed smoothing width (rating points) so curves are comparable between players
+FORM_WINDOW = 5         # rolling average window for the form chart
+PS_ACCENT = "#2a6fdb"
+PS_GREY = "#9aa0a6"
+RESULT_COLOURS = {"W": "#2e9e5b", "D": "#e0a800", "L": "#d1342f"}
+ROLE_PLURAL = {"Defender": "defenders", "Midfielder": "midfielders", "Forward": "forwards"}
+
+# Spotlight cards per position: (column in the metrics table, label, format, higher is better)
+SPOTLIGHT = {
+    "Defender": [("Goals conceded/G", "Goals conceded / game", "{:.2f}", False),
+                 ("Clean sheet %", "Clean sheets", "{:.0f}%", True),
+                 ("Defender score", "Defender score", "{:.1f}", True),
+                 ("Impact", "Impact (goals/match)", "{:+.2f}", True)],
+    "Midfielder": [("Assists/G", "Assists / game", "{:.2f}", True),
+                   ("G+A/G", "Goals + assists / game", "{:.2f}", True),
+                   ("Midfielder score", "Midfielder score", "{:.1f}", True),
+                   ("Avg rating", "Average rating", "{:.2f}", True)],
+    "Forward": [("Goals/G", "Goals / game", "{:.2f}", True),
+                ("Goal share %", "Share of team goals", "{:.0f}%", True),
+                ("Scored in %", "Scored in matches", "{:.0f}%", True),
+                ("Forward score", "Forward score", "{:.1f}", True)],
+    None: [("Goals/G", "Goals / game", "{:.2f}", True),
+           ("Assists/G", "Assists / game", "{:.2f}", True),
+           ("G+A/G", "Goals + assists / game", "{:.2f}", True),
+           ("Impact", "Impact (goals/match)", "{:+.2f}", True)],
+}
+
+# Radar axes per position: (column, label, higher is better). Each axis is a percentile against comparable players.
+RADAR_AXES = {
+    "Defender": [("Defender score", "Defender score", True), ("Impact", "Impact", True),
+                 ("Goals conceded/G", "Few goals conceded", False), ("Clean sheet %", "Clean sheets", True),
+                 ("Win %", "Win %", True), ("Avg rating", "Avg rating", True)],
+    "Midfielder": [("Assists/G", "Assists / game", True), ("G+A/G", "Goals + assists / game", True),
+                   ("Impact", "Impact", True), ("Win %", "Win %", True),
+                   ("Avg rating", "Avg rating", True), ("MVP/G", "MVPs / game", True)],
+    "Forward": [("Goals/G", "Goals / game", True), ("Goal share %", "Share of team goals", True),
+                ("Scored in %", "Scored in matches", True), ("Forward score", "Forward score", True),
+                ("Win %", "Win %", True), ("Avg rating", "Avg rating", True)],
+    None: [("Goals/G", "Goals / game", True), ("Assists/G", "Assists / game", True),
+           ("Win %", "Win %", True), ("Avg rating", "Avg rating", True),
+           ("MVP/G", "MVPs / game", True), ("Impact", "Impact", True)],
+}
+
+
+def longest_run(flags):
+    best = cur = 0
+    for f in flags:
+        cur = cur + 1 if f else 0
+        best = max(best, cur)
+    return best
+
+
+def player_log(df, player):
+    """One row per match the player played, oldest first."""
+    d = prepare_matches(df)
+    d = d[d["Player Name"] == player].sort_values(["Date", "Match ID"]).copy()
+    mvp = matches_df.drop_duplicates("Match ID").set_index("Match ID")["MVP"]
+    d["MVP Award"] = d["Match ID"].map(mvp).eq(player)
+    d["Result Letter"] = np.select([d["Win"] == 1, d["Loss"] == 1], ["W", "L"], default="D")
+    d["Game #"] = np.arange(1, len(d) + 1)
+    return d.reset_index(drop=True)
+
+
+def metrics_table(period_df, ratings):
+    """One row per player in the period with every per-game / percentage metric used by the Player stats tab.
+    Strength-type columns (Impact and the position scores) come from the All Time ratings."""
+    d = prepare_matches(period_df)
+    # MVP awards counted exactly like the leaderboards: by name, from the Matches sheet, for matches in the period
+    period_mvps = matches_df.loc[matches_df["Match ID"].isin(period_df["Match ID"]), "MVP"]
+    d["Clean"] = (d["Opp Score"] == 0).astype(int)
+    d["Scored"] = (d["Goals Scored"] > 0).astype(int)
+    g = d.groupby("Player Name")
+    n = g.size()
+    t = pd.DataFrame({
+        "Matches": n,
+        "Won": g["Win"].sum(), "Drew": g["Draw"].sum(), "Lost": g["Loss"].sum(),
+        "Goals": g["Goals Scored"].sum(), "Assists": g["Assists"].sum(),
+        "Own Goals": g["Own Goals"].sum(),
+        "Avg rating": g["Evaluation"].mean(), "Rated": g["Evaluation"].count(),
+        "Goals conceded/G": g["Opp Score"].mean(),
+        "Clean sheet %": g["Clean"].mean() * 100,
+        "Scored in %": g["Scored"].mean() * 100,
+        "Win %": g["Win"].mean() * 100,
+    })
+    t["MVPs"] = t.index.map(period_mvps.value_counts()).fillna(0).astype(int)
+    t["Goals/G"] = t["Goals"] / n
+    t["Assists/G"] = t["Assists"] / n
+    t["G+A/G"] = (t["Goals"] + t["Assists"]) / n
+    t["MVP/G"] = t["MVPs"] / n
+    team_goals = g["Team Score"].sum()
+    t["Goal share %"] = (t["Goals"] / team_goals.replace(0, np.nan) * 100).fillna(0)
+    r = ratings.reindex(t.index)
+    t["Impact"] = r["Impact"]
+    t["Strength"] = r["Strength"]
+    t["Defender score"] = r["Defender"]
+    t["Midfielder score"] = r["Midfielder"]
+    t["Forward score"] = r["Forward"]
+    return t
+
+
+def reference_pool(metrics, role):
+    """Players a selected player is compared with: regulars of the same position (at least 3), else all regulars."""
+    reg = metrics.index[metrics["Matches"] >= REFERENCE_GAMES]
+    if len(reg) < 5:
+        reg = metrics.index[metrics["Matches"] > 0]
+    if role:
+        same = [p for p in reg if role in positions_map.get(p, ())]
+        if len(same) >= 3:
+            return pd.Index(same), ROLE_PLURAL[role]
+    return pd.Index(reg), "regulars"
+
+
+def rank_text(metrics, pool, player, col, higher=True):
+    vals = metrics.loc[pool, col].dropna()
+    if player not in vals.index:
+        return "not enough games to rank"
+    v = vals[player]
+    rank = int((vals > v).sum() + 1) if higher else int((vals < v).sum() + 1)
+    return f"#{rank} of {len(vals)}"
+
+
+def percentile(pool_values, v):
+    s = pool_values.dropna()
+    if s.empty:
+        return np.nan
+    return 100 * ((s < v).sum() + 0.5 * (s == v).sum()) / len(s)
+
+
+def radar_figure(metrics, pool, player, axes, group_label):
+    labels, vals, raw = [], [], []
+    for col, label, higher in axes:
+        v = metrics.loc[player, col]
+        if pd.isna(v):
+            continue
+        sign = 1 if higher else -1
+        p = percentile(metrics.loc[pool, col] * sign, v * sign)
+        if pd.isna(p):
+            continue
+        labels.append(label)
+        vals.append(round(float(p), 0))
+        raw.append(float(v))
+    if len(labels) < 3:
+        return None
+    theta = labels + [labels[0]]
+    fig = go.Figure()
+    fig.add_trace(go.Scatterpolar(r=[50] * len(theta), theta=theta, name=f"Median of {group_label}",
+                                  mode="lines", line=dict(color=PS_GREY, dash="dot")))
+    fig.add_trace(go.Scatterpolar(r=vals + [vals[0]], theta=theta, name=player, fill="toself",
+                                  mode="lines+markers", line=dict(color=PS_ACCENT),
+                                  customdata=raw + [raw[0]],
+                                  hovertemplate="%{theta}<br>percentile %{r:.0f}<br>value %{customdata:.2f}<extra></extra>"))
+    fig.update_layout(polar=dict(radialaxis=dict(range=[0, 100], tickvals=[25, 50, 75, 100])),
+                      height=380, margin=dict(l=50, r=50, t=20, b=20),
+                      legend=dict(orientation="h", y=-0.1))
+    return fig
+
+
+def form_figure(log):
+    rated = log.dropna(subset=["Evaluation"])
+    has_rating = not rated.empty
+    rows = 2 if has_rating else 1
+    fig = make_subplots(rows=rows, cols=1, shared_xaxes=True, vertical_spacing=0.08,
+                        row_heights=[0.6, 0.4] if has_rating else [1.0])
+    if has_rating:
+        fig.add_trace(go.Scatter(x=rated["Date"], y=rated["Evaluation"], mode="lines+markers", name="Rating",
+                                 line=dict(color=PS_ACCENT)), row=1, col=1)
+        roll = rated["Evaluation"].rolling(FORM_WINDOW, min_periods=3).mean()
+        fig.add_trace(go.Scatter(x=rated["Date"], y=roll, mode="lines", name=f"{FORM_WINDOW}-match average",
+                                 line=dict(color="#e07b00", dash="dash")), row=1, col=1)
+        fig.update_yaxes(title_text="Rating", row=1, col=1)
+    fig.add_trace(go.Bar(x=log["Date"], y=log["Goals Scored"], name="Goals", marker_color="#d1342f"), row=rows, col=1)
+    fig.add_trace(go.Bar(x=log["Date"], y=log["Assists"], name="Assists", marker_color="#1f5fbf"), row=rows, col=1)
+    fig.update_yaxes(title_text="Goals / assists", row=rows, col=1)
+    fig.update_layout(barmode="group", hovermode="x unified", height=460 if has_rating else 280,
+                      margin=dict(l=10, r=10, t=20, b=10), legend=dict(orientation="h", y=1.08))
+    return fig
+
+
+def cumulative_figure(period_df, log, metric, pool, player):
+    col = "Goals Scored" if metric == "Goals" else "Assists"
+    d = prepare_matches(period_df)
+    d = d[d["Player Name"].isin(pool)].sort_values(["Player Name", "Date", "Match ID"])
+    d["k"] = d.groupby("Player Name").cumcount() + 1
+    d["cum"] = d.groupby("Player Name")[col].cumsum()
+    avg = d.groupby("k")["cum"].mean()
+    count = d.groupby("k").size()
+    avg = avg[count >= max(3, int(np.ceil(0.5 * len(pool))))]   # only while at least half the group is still counted
+    fig = go.Figure()
+    if not avg.empty:
+        fig.add_trace(go.Scatter(x=avg.index, y=avg.values, mode="lines", name="Group average",
+                                 line=dict(color=PS_GREY, dash="dot")))
+    fig.add_trace(go.Scatter(x=log["Game #"], y=log[col].cumsum(), mode="lines+markers", name=player,
+                             line=dict(color=PS_ACCENT, shape="hv")))
+    fig.update_layout(xaxis_title="Games played", yaxis_title=f"Cumulative {metric.lower()}",
+                      hovermode="x unified", height=340, margin=dict(l=10, r=10, t=20, b=10),
+                      legend=dict(orientation="h", y=1.1))
+    return fig
+
+
+def kde_curve(values, grid, bw=RATING_BW):
+    """Gaussian kernel density estimate with a fixed bandwidth (area under the curve = 1)."""
+    v = np.asarray(values, float)
+    z = (grid[:, None] - v[None, :]) / bw
+    return (np.exp(-0.5 * z ** 2) / np.sqrt(2 * np.pi) / bw).mean(axis=1)
+
+
+def rating_distribution_figure(log, others, player, compare_label):
+    own = log[["Date", "Evaluation"]].dropna()
+    all_ratings = pd.to_numeric(lineups_df["Evaluation"], errors="coerce").dropna()
+    lo = max(1.0, float(np.floor(all_ratings.min() - 0.5)))
+    hi = min(10.0, float(np.ceil(all_ratings.max() + 0.5)))
+    grid = np.linspace(lo, hi, 240)
+    fig = go.Figure()
+    if len(others) >= MIN_RATED_KDE:
+        fig.add_trace(go.Scatter(x=grid, y=kde_curve(others.values, grid), mode="lines", name=compare_label,
+                                 fill="tozeroy", line=dict(color=PS_GREY), opacity=0.5))
+    smooth = len(own) >= MIN_RATED_KDE
+    if smooth:
+        fig.add_trace(go.Scatter(x=grid, y=kde_curve(own["Evaluation"].values, grid), mode="lines", name=player,
+                                 fill="tozeroy", line=dict(color=PS_ACCENT), opacity=0.6))
+        fig.add_vline(x=float(own["Evaluation"].mean()), line_dash="dash", line_color=PS_ACCENT,
+                      annotation_text=f"mean {own['Evaluation'].mean():.2f}", annotation_position="top")
+        fig.add_vline(x=float(own["Evaluation"].median()), line_dash="dot", line_color="#e07b00",
+                      annotation_text=f"median {own['Evaluation'].median():.2f}", annotation_position="bottom right")
+    # one tick per rated match, so the curve never looks more precise than the data
+    fig.add_trace(go.Scatter(x=own["Evaluation"], y=[0] * len(own), mode="markers", name="Rated matches",
+                             marker=dict(symbol="line-ns-open", size=16, line=dict(width=2, color=PS_ACCENT)),
+                             text=own["Date"].dt.strftime("%d %b %Y"),
+                             hovertemplate="%{x} on %{text}<extra></extra>"))
+    fig.update_layout(xaxis_title="Rating", yaxis=dict(showticklabels=False, title="Density"),
+                      height=340, margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation="h", y=1.12))
+    fig.update_xaxes(range=[lo, hi])
+    return fig, smooth
+
+
+def pair_table(period_df, player, same_team=True):
+    """Result of `player` against / alongside every other player: games, W/D/L and win %."""
+    d = prepare_matches(period_df)[["Match ID", "Team (A/B)", "Player Name", "Win", "Draw", "Loss"]]
+    mine = d[d["Player Name"] == player][["Match ID", "Team (A/B)", "Win", "Draw", "Loss"]]
+    mine = mine.rename(columns={"Team (A/B)": "mine", "Win": "pW", "Draw": "pD", "Loss": "pL"})
+    j = d[d["Player Name"] != player].merge(mine, on="Match ID")
+    j = j[(j["Team (A/B)"] == j["mine"]) if same_team else (j["Team (A/B)"] != j["mine"])]
+    if j.empty:
+        return pd.DataFrame(columns=["Games", "W", "D", "L", "Win %"])
+    g = j.groupby("Player Name")
+    t = pd.DataFrame({"Games": g.size(), "W": g["pW"].sum(), "D": g["pD"].sum(), "L": g["pL"].sum()})
+    t["Win %"] = t["W"] / t["Games"] * 100
+    return t
+
+
+def pair_figure(table, own_win, title):
+    t = table.sort_values(["Win %", "Games"], ascending=False)
+    if len(t) > 16:
+        t = pd.concat([t.head(8), t.tail(8)])
+    colours = [RESULT_COLOURS["W"] if v >= own_win else RESULT_COLOURS["L"] for v in t["Win %"]]
+    fig = go.Figure(go.Bar(
+        x=t["Win %"], y=t.index, orientation="h", marker_color=colours,
+        text=[f"{int(w)}-{int(d)}-{int(l)}" for w, d, l in zip(t["W"], t["D"], t["L"])], textposition="outside",
+        hovertemplate="%{y}: %{x:.0f}% wins<extra></extra>"))
+    fig.add_vline(x=own_win, line_dash="dash", line_color=PS_GREY,
+                  annotation_text=f"player average {own_win:.0f}%", annotation_position="top")
+    fig.update_layout(title=title, xaxis=dict(range=[0, 115], title="Win %"),
+                      yaxis=dict(autorange="reversed"), height=max(220, 70 + 26 * len(t)),
+                      margin=dict(l=10, r=10, t=50, b=10))
+    return fig
+
+
+def absence_effect(period_df, player, together):
+    """Win % of the player's usual teammates in matches he did not play (None when there is too little data)."""
+    d = prepare_matches(period_df)
+    played = set(d.loc[d["Player Name"] == player, "Match ID"])
+    usual = together.index[together["Games"] >= MIN_TOGETHER]
+    away = d[d["Player Name"].isin(usual) & ~d["Match ID"].isin(played)]
+    if len(away) < MIN_ABSENT_GAMES:
+        return None, len(away)
+    return float(away["Win"].mean() * 100), len(away)
+
+
+def attendance_figure(period_df, played_ids):
+    m = period_df.drop_duplicates("Match ID")[["Match ID", "Date"]].sort_values("Date")
+    was_there = m["Match ID"].isin(played_ids)
+    fig = go.Figure(go.Bar(
+        x=m["Date"], y=[1] * len(m), marker_color=[PS_ACCENT if p else "#d0d3d8" for p in was_there],
+        text=["Played" if p else "Missed" for p in was_there], hovertemplate="%{x|%d %b %Y}: %{text}<extra></extra>"))
+    fig.update_layout(height=110, margin=dict(l=10, r=10, t=10, b=10), showlegend=False,
+                      yaxis=dict(visible=False), bargap=0.15)
+    return fig
+
+
+def result_tiles(letters):
+    tiles = "".join(
+        f"<span style='display:inline-block;width:2rem;height:2rem;line-height:2rem;text-align:center;"
+        f"margin-right:0.25rem;border-radius:0.4rem;color:white;font-weight:700;background:{RESULT_COLOURS[r]}'>{r}</span>"
+        for r in letters)
+    return tiles
+
+
+def show_card(col, label, value, sub=None):
+    with col:
+        st.metric(label, value)
+        if sub:
+            st.caption(sub)
+
+
+@fragment
+def render_player_stats():
+    st.subheader("Player Stats")
+    st.caption("Pick a player to see their record, form and profile. Strength, Impact and the position scores are "
+               "the All Time ones from the Team Generator; everything else follows the period you choose.")
+
+    period = st.radio("Period", ["All Time", "2027 Season", "2026 Season"], horizontal=True, key="ps_period")
+    period_df = {"All Time": lineups_df, "2027 Season": in_season(SEASON_2027),
+                 "2026 Season": in_season(SEASON_2026)}[period]
+    if period_df.empty:
+        st.info("No matches played in this period yet.")
+        return
+
+    players = sorted(period_df["Player Name"].dropna().unique())
+    most_games = period_df["Player Name"].value_counts().idxmax()
+    player = st.selectbox("Player", players, index=players.index(most_games), key="ps_player")
+
+    stats_all = compute_player_stats(lineups_df, matches_df["MVP"])
+    ratings = assign_positions(build_ratings(stats_all, player_impact(lineups_df), positions_map),
+                               stats_all, player_off_def(lineups_df), positions_map)
+    metrics = metrics_table(period_df, ratings)
+    log = player_log(period_df, player)
+    me = metrics.loc[player]
+
+    # Position used for the spotlight and the radar
+    listed = list(positions_map.get(player, ()))
+    letter_to_role = {r[0]: r for r in ROLES}
+    assigned = letter_to_role.get(ratings.loc[player, "Position"]) if player in ratings.index else None
+    if len(listed) > 1:
+        role = st.radio("Show stats for position", listed,
+                        index=listed.index(assigned) if assigned in listed else 0,
+                        horizontal=True, key=f"ps_role_{player}")
+    else:
+        role = listed[0] if listed else None
+    pool, group_label = reference_pool(metrics, role)
+    everyone = metrics.index
+
+    # ---- Headline numbers ----
+    rated_n = int(me["Rated"])
+    n_matches_period = period_df["Match ID"].nunique()
+    cols = st.columns(6)
+    show_card(cols[0], "Matches played", int(me["Matches"]), rank_text(metrics, everyone, player, "Matches") + " players")
+    show_card(cols[1], "Record (W-D-L)", f"{int(me['Won'])}-{int(me['Drew'])}-{int(me['Lost'])}")
+    show_card(cols[2], "Win %", f"{me['Win %']:.0f}%",
+              rank_text(metrics, pool, player, "Win %") + f" {group_label}")
+    show_card(cols[3], "Goals", int(me["Goals"]), rank_text(metrics, everyone, player, "Goals") + " players")
+    show_card(cols[4], "Assists", int(me["Assists"]), rank_text(metrics, everyone, player, "Assists") + " players")
+    show_card(cols[5], "MVP awards", int(me["MVPs"]), rank_text(metrics, everyone, player, "MVPs") + " players")
+    cols = st.columns(6)
+    show_card(cols[0], "Average rating", "n/a" if pd.isna(me["Avg rating"]) else f"{me['Avg rating']:.2f}",
+              f"{rated_n} rated game{'s' if rated_n != 1 else ''}")
+    show_card(cols[1], "Goals + assists / game", f"{me['G+A/G']:.2f}",
+              rank_text(metrics, pool, player, "G+A/G") + f" {group_label}")
+    show_card(cols[2], "Own goals", int(me["Own Goals"]))
+    show_card(cols[3], "Strength (All Time)", "n/a" if pd.isna(me["Strength"]) else f"{me['Strength']:.1f}")
+    show_card(cols[4], "Position", role if role else "None listed",
+              ("Also: " + ", ".join(p for p in listed if p != role)) if len(listed) > 1 else None)
+    show_card(cols[5], "Attendance", f"{me['Matches'] / n_matches_period * 100:.0f}%",
+              f"{int(me['Matches'])} of {n_matches_period} matches")
+    if len(pool) and player not in pool:
+        st.caption(f"{player} has fewer than {REFERENCE_GAMES} games in this period, so comparisons and ranks "
+                   "against regulars are only indicative.")
+
+    # ---- Position spotlight ----
+    st.markdown(f"#### {role if role else 'Player'} spotlight")
+    cards = SPOTLIGHT[role if role in SPOTLIGHT else None]
+    cols = st.columns(len(cards))
+    for c, (col, label, fmt_, higher) in zip(cols, cards):
+        v = me[col]
+        show_card(c, label, "n/a" if pd.isna(v) else fmt_.format(v),
+                  rank_text(metrics, pool, player, col, higher) + f" {group_label}")
+    if role == "Defender":
+        st.caption("Goals conceded and clean sheets are team results (the whole side defends), so read them next to "
+                   "the Defender score and Impact, which adjust for teammates and opponents.")
+    elif role == "Midfielder":
+        st.caption("Midfielders are judged on creating as much as scoring, so assists and goals + assists lead.")
+    elif role == "Forward":
+        st.caption("Share of team goals = the player's goals divided by all goals his teams scored in his matches.")
+
+    # ---- Form ----
+    st.markdown("#### Form over time")
+    rated = log["Evaluation"].dropna()
+    if len(rated) >= FORM_WINDOW + 1:
+        st.caption(f"Last {FORM_WINDOW} ratings average {rated.tail(FORM_WINDOW).mean():.2f} "
+                   f"(period average {rated.mean():.2f}).")
+    elif rated.empty:
+        st.caption("No ratings recorded for this player in this period, so only goals and assists are shown.")
+    st.plotly_chart(form_figure(log), use_container_width=True, key=f"ps_form_{player}_{period}")
+
+    # ---- Profile (radar) and results ----
+    left, right = st.columns(2)
+    with left:
+        st.markdown("#### Profile")
+        radar = radar_figure(metrics, pool, player, RADAR_AXES[role if role in RADAR_AXES else None], group_label)
+        if radar is None:
+            st.info("Not enough data to draw the profile yet.")
+        else:
+            st.plotly_chart(radar, use_container_width=True, key=f"ps_radar_{player}_{period}_{role}")
+            st.caption(f"Each axis is a percentile against {group_label} (50 = the middle one, 100 = best). "
+                       "Axes with no data for this player are left out.")
+    with right:
+        st.markdown("#### Results")
+        pie = go.Figure(go.Pie(labels=["Won", "Drew", "Lost"],
+                               values=[int(me["Won"]), int(me["Drew"]), int(me["Lost"])], hole=0.55, sort=False,
+                               marker=dict(colors=[RESULT_COLOURS["W"], RESULT_COLOURS["D"], RESULT_COLOURS["L"]]),
+                               textinfo="label+value"))
+        pie.update_layout(height=260, margin=dict(l=10, r=10, t=10, b=10), showlegend=False,
+                          annotations=[dict(text=f"{me['Win %']:.0f}%<br>wins", x=0.5, y=0.5, showarrow=False)])
+        st.plotly_chart(pie, use_container_width=True, key=f"ps_pie_{player}_{period}")
+        st.markdown("**Last 10 matches** (oldest to newest)")
+        st.markdown(result_tiles(log["Result Letter"].tail(10)), unsafe_allow_html=True)
+
+    # ---- Cumulative ----
+    st.markdown("#### Cumulative goals and assists")
+    metric = st.radio("Stat", ["Goals", "Assists"], horizontal=True, key="ps_cum_metric")
+    st.plotly_chart(cumulative_figure(period_df, log, metric, pool, player), use_container_width=True,
+                    key=f"ps_cum_{player}_{period}_{metric}_{role}")
+    st.caption(f"The dotted line is the average of {group_label}, drawn while at least half of them have played "
+               "that many games.")
+
+    # ---- Rating distribution ----
+    st.markdown("#### Rating distribution")
+    compare = st.radio("Compare with", ["All other players", "Same position"], horizontal=True, key="ps_cmp")
+    others_df = period_df[period_df["Player Name"] != player]
+    if compare == "Same position" and role:
+        others_df = others_df[others_df["Player Name"].map(lambda p: role in positions_map.get(p, ()))]
+        compare_label = f"Other {ROLE_PLURAL[role]}"
+    else:
+        compare_label = "All other players"
+    others = pd.to_numeric(others_df["Evaluation"], errors="coerce").dropna()
+    if rated.empty:
+        st.info("No ratings recorded for this player in this period.")
+    else:
+        fig, smooth = rating_distribution_figure(log, others, player, compare_label)
+        st.plotly_chart(fig, use_container_width=True, key=f"ps_kde_{player}_{period}_{compare}_{role}")
+        if smooth:
+            st.caption(f"Smoothed with a fixed width of {RATING_BW} rating points so curves can be compared. "
+                       "Each tick at the bottom is one rated match.")
+        else:
+            st.caption(f"Only {len(rated)} rating{'s' if len(rated) != 1 else ''} (a smooth curve needs "
+                       f"{MIN_RATED_KDE}+), so just the individual ratings are shown.")
+
+    # ---- Teammates and opponents ----
+    st.markdown("#### Teammates and opponents")
+    mates = pair_table(period_df, player, same_team=True)
+    foes = pair_table(period_df, player, same_team=False)
+    left, right = st.columns(2)
+    with left:
+        shown = mates[mates["Games"] >= MIN_TOGETHER]
+        if shown.empty:
+            st.info(f"No teammate has played {MIN_TOGETHER}+ games with {player} yet.")
+        else:
+            st.plotly_chart(pair_figure(shown, me["Win %"], "Win % with each teammate"),
+                            use_container_width=True, key=f"ps_mates_{player}_{period}")
+    with right:
+        shown = foes[foes["Games"] >= MIN_TOGETHER]
+        if shown.empty:
+            st.info(f"No opponent has been faced {MIN_TOGETHER}+ times yet.")
+        else:
+            st.plotly_chart(pair_figure(shown, me["Win %"], "Win % against each opponent"),
+                            use_container_width=True, key=f"ps_foes_{player}_{period}")
+    st.caption(f"Only players met at least {MIN_TOGETHER} times. Labels show wins-draws-losses. Green bars are above "
+               "the player's own win %, red below.")
+    without, n_away = absence_effect(period_df, player, mates)
+    if without is None:
+        st.caption("Win % with vs without him: not enough matches where his usual teammates played without him.")
+    else:
+        st.caption(f"**With vs without:** the team wins {me['Win %']:.0f}% of the time when {player} plays. His usual "
+                   f"teammates (those with {MIN_TOGETHER}+ games alongside him) win {without:.0f}% in the "
+                   f"{n_away} games they played without him.")
+
+    # ---- Records and streaks ----
+    st.markdown("#### Records and streaks")
+    best_goal_row = log.loc[log["Goals Scored"].idxmax()]
+    cols = st.columns(5)
+    show_card(cols[0], "Longest winning run", longest_run(log["Win"] == 1), "games played in a row")
+    show_card(cols[1], "Longest unbeaten run", longest_run(log["Loss"] == 0), "games played in a row")
+    show_card(cols[2], "Longest scoring run", longest_run(log["Goals Scored"] > 0), "games with a goal in a row")
+    show_card(cols[3], "Most goals in a match", int(best_goal_row["Goals Scored"]),
+              best_goal_row["Date"].strftime("%d %b %Y") if best_goal_row["Goals Scored"] > 0 else None)
+    if rated.empty:
+        show_card(cols[4], "Best / worst rating", "n/a")
+    else:
+        top, low = log.loc[log["Evaluation"].idxmax()], log.loc[log["Evaluation"].idxmin()]
+        show_card(cols[4], "Best / worst rating", f"{top['Evaluation']:g} / {low['Evaluation']:g}",
+                  f"{top['Date'].strftime('%d %b %y')} / {low['Date'].strftime('%d %b %y')}")
+
+    # ---- Attendance ----
+    st.markdown("#### Attendance")
+    st.plotly_chart(attendance_figure(period_df, set(log["Match ID"])), use_container_width=True,
+                    key=f"ps_att_{player}_{period}")
+    st.caption("One bar per match in the period: blue = played, grey = missed.")
+
+    # ---- Match log ----
+    st.markdown("#### Match log")
+    shown = pd.DataFrame({
+        "Date": log["Date"].dt.strftime("%d %b %Y"),
+        "Team": log["Team (A/B)"],
+        "Score": log["Team Score"].map("{:g}".format) + "-" + log["Opp Score"].map("{:g}".format),
+        "Result": log["Result Letter"],
+        "Goals": log["Goals Scored"].astype(int),
+        "Assists": log["Assists"].astype(int),
+        "Own goals": log["Own Goals"].astype(int),
+        "Rating": log["Evaluation"],
+        "MVP": np.where(log["MVP Award"], "MVP", ""),
+    }).iloc[::-1]
+    st.dataframe(shown, hide_index=True, use_container_width=True)
+
+
+# ---------------------------------------------------------------------------
+# Tabs: 2027 Season, 2026 Season, All Time, Player Stats, Team Generator
 # ---------------------------------------------------------------------------
 def fmt(d):
     return d.strftime("%d %B %Y").lstrip("0")
@@ -883,7 +1404,8 @@ def in_season(season):
     return lineups_df[(lineups_df["Date"] >= start) & (lineups_df["Date"] <= end)]
 
 
-tab_2027, tab_2026, tab_all, tab_teams = st.tabs(["2027 Season", "2026 Season", "All Time", "Team Generator"])
+tab_2027, tab_2026, tab_all, tab_players, tab_teams = st.tabs(
+    ["2027 Season", "2026 Season", "All Time", "Player Stats", "Team Generator"])
 
 with tab_2027:
     render_period(
@@ -900,6 +1422,9 @@ with tab_2026:
 
 with tab_all:
     render_period(lineups_df, "all")
+
+with tab_players:
+    render_player_stats()
 
 with tab_teams:
     render_team_generator(compute_player_stats(lineups_df, matches_df["MVP"]))
