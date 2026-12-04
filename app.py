@@ -8,7 +8,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 import matplotlib.pyplot as plt
-from st_aggrid import AgGrid, GridOptionsBuilder
+from st_aggrid import AgGrid, GridOptionsBuilder, GridUpdateMode
 
 # ---------------------------------------------------------------------------
 # Config
@@ -143,16 +143,23 @@ def compute_pairings(df):
 # ---------------------------------------------------------------------------
 # Rendering helpers
 # ---------------------------------------------------------------------------
-def render_table(df, key, height=180, leaderboard=False):
+def table_height(n_rows, max_height=420):
+    """Height that fits `n_rows` rows (header + rows), capped so long tables scroll inside the grid."""
+    return int(min(max_height, 60 + 42 * n_rows))
+
+
+def render_table(df, key, height=180, leaderboard=False, numbered=True):
     # Position in the ranking (1 = first row), shown as the left-most column
     df = df.reset_index(drop=True)
-    df.insert(0, "#", np.arange(1, len(df) + 1))
+    if numbered:
+        df.insert(0, "#", np.arange(1, len(df) + 1))
 
     gb = GridOptionsBuilder.from_dataframe(df)
-    gb.configure_default_column(editable=False, sortable=True, filter=leaderboard)
+    # Columns are fixed: no dragging to reorder, no resizing. Sorting (click a header) still works.
+    gb.configure_default_column(editable=False, sortable=True, filter=leaderboard, resizable=False, suppressMovable=True)
     if leaderboard:
         gb.configure_pagination(enabled=True)
-    gb.configure_grid_options(domLayout="normal", suppressHorizontalScroll=False)
+    gb.configure_grid_options(domLayout="normal", suppressHorizontalScroll=False, suppressMovableColumns=True)
     for col in df.columns:
         if col == "#":
             gb.configure_column(col, width=70, minWidth=70, maxWidth=70, cellStyle={"textAlign": "center"})
@@ -169,6 +176,7 @@ def render_table(df, key, height=180, leaderboard=False):
         enable_enterprise_modules=False,
         height=height,
         fit_columns_on_grid_load=False,
+        update_mode=GridUpdateMode.NO_UPDATE,   # sorting happens in the browser; no rerun that could reset the grid
         key=key,
     )
 
@@ -184,6 +192,15 @@ def render_top5(stats, key, title, caption, sort_col, cols, min_games=0, rename=
     if rename:
         top = top.rename(columns=rename)
     render_table(top, key=key)
+
+
+def show_plot(fig, use_container_width=True, key=None):
+    """Every chart goes through here: hover and tooltips work, but zooming, panning and the toolbar are off."""
+    fig.update_xaxes(fixedrange=True)
+    fig.update_yaxes(fixedrange=True)
+    fig.update_layout(dragmode=False)
+    st.plotly_chart(fig, use_container_width=use_container_width, key=key,
+                    config={"displayModeBar": False, "scrollZoom": False, "doubleClick": False})
 
 
 @fragment
@@ -237,7 +254,7 @@ def render_trends(period_df, key):
         legend_title_text="Player", hovermode="x unified",
         margin=dict(l=10, r=10, t=20, b=10), height=480,
     )
-    st.plotly_chart(fig, use_container_width=True, key=f"{key}_trend_chart")
+    show_plot(fig, use_container_width=True, key=f"{key}_trend_chart")
 
 
 @st.cache_data(show_spinner="Drawing heatmap...")
@@ -681,7 +698,7 @@ def balance_by_position(strength, groups, n_teams, seed, restarts=200):
     return [list(t) for t in chosen], len(good)
 
 
-def show_teams(ratings, teams, final_pos, note=""):
+def show_teams(ratings, teams, final_pos, note="", key="tg"):
     """Shared display: one table per team, the pitch, the balance check and the Strength explanation.
     `teams` is a list of lists of player names; `final_pos` maps each player to D / M / F / -."""
     names = "ABCD"
@@ -699,7 +716,8 @@ def show_teams(ratings, teams, final_pos, note=""):
             st.markdown(f"**Team {names[t]}**")
             shown = team[["Player Name", "Position", "Listed", "Matches"]].copy()
             shown["Position"] = shown["Position"].map(POSITION_NAMES)
-            st.dataframe(shown.rename(columns={"Listed": "Can play"}), hide_index=True, use_container_width=True)
+            render_table(shown.rename(columns={"Listed": "Can play"}), key=f"{key}_team_{t}",
+                         height=table_height(len(shown)), numbered=False)
         summary.append({
             "Team": f"Team {names[t]}",
             "Players": len(team),
@@ -720,7 +738,7 @@ def show_teams(ratings, teams, final_pos, note=""):
                "then midfielders (yellow), then forwards (red). Players with no position are shown in grey in midfield.")
     summary_df = pd.DataFrame(summary)
     st.markdown("**Balance check**")
-    st.dataframe(summary_df, hide_index=True, use_container_width=True)
+    render_table(summary_df, key=f"{key}_balance", height=table_height(len(summary_df)), numbered=False)
     gap = summary_df["Avg Strength"].max() - summary_df["Avg Strength"].min()
     st.caption(f"Gap in average Strength between the strongest and weakest team: {gap:.1f} points. " + note)
 
@@ -852,7 +870,7 @@ def render_manual(ratings):
     if any(len(t) == 0 for t in teams):
         st.info("Add at least one player to every team to see the teams.")
         return
-    show_teams(ratings, teams, ratings["Position"].to_dict())
+    show_teams(ratings, teams, ratings["Position"].to_dict(), key="mt")
 
 
 @fragment
@@ -874,7 +892,7 @@ def render_team_generator(stats):
 
 
 # ---------------------------------------------------------------------------
-# Player stats tab
+# Individual Stats tab
 # ---------------------------------------------------------------------------
 MIN_TOGETHER = 3        # teammate / opponent charts: at least this many games together
 MIN_ABSENT_GAMES = 5    # "without him" win %: at least this many teammate-games
@@ -894,7 +912,7 @@ SPOTLIGHT = {
                  ("Impact", "Impact (goals/match)", "{:+.2f}", True)],
     "Midfielder": [("Assists/G", "Assists / game", "{:.2f}", True),
                    ("G+A/G", "Goals + assists / game", "{:.2f}", True),
-                   ("Midfielder score", "Midfielder score", "{:.1f}", True),
+                   ("Impact", "Impact (goals/match)", "{:+.2f}", True),
                    ("Avg rating", "Average rating", "{:.2f}", True)],
     "Forward": [("Goals/G", "Goals / game", "{:.2f}", True),
                 ("Goal share %", "Share of team goals", "{:.0f}%", True),
@@ -905,23 +923,6 @@ SPOTLIGHT = {
            ("G+A/G", "Goals + assists / game", "{:.2f}", True),
            ("Impact", "Impact (goals/match)", "{:+.2f}", True)],
 }
-
-# Radar axes per position: (column, label, higher is better). Each axis is a percentile against comparable players.
-RADAR_AXES = {
-    "Defender": [("Defender score", "Defender score", True), ("Impact", "Impact", True),
-                 ("Goals conceded/G", "Few goals conceded", False), ("Clean sheet %", "Clean sheets", True),
-                 ("Win %", "Win %", True), ("Avg rating", "Avg rating", True)],
-    "Midfielder": [("Assists/G", "Assists / game", True), ("G+A/G", "Goals + assists / game", True),
-                   ("Impact", "Impact", True), ("Win %", "Win %", True),
-                   ("Avg rating", "Avg rating", True), ("MVP/G", "MVPs / game", True)],
-    "Forward": [("Goals/G", "Goals / game", True), ("Goal share %", "Share of team goals", True),
-                ("Scored in %", "Scored in matches", True), ("Forward score", "Forward score", True),
-                ("Win %", "Win %", True), ("Avg rating", "Avg rating", True)],
-    None: [("Goals/G", "Goals / game", True), ("Assists/G", "Assists / game", True),
-           ("Win %", "Win %", True), ("Avg rating", "Avg rating", True),
-           ("MVP/G", "MVPs / game", True), ("Impact", "Impact", True)],
-}
-
 
 def longest_run(flags):
     best = cur = 0
@@ -944,7 +945,7 @@ def player_log(df, player):
 
 def metrics_table(period_df, ratings):
     """One row per player in the period with every per-game / percentage metric used by the Player stats tab.
-    Strength-type columns (Impact and the position scores) come from the All Time ratings."""
+    Impact and the Defender / Forward scores come from the All Time ratings."""
     d = prepare_matches(period_df)
     # MVP awards counted exactly like the leaderboards: by name, from the Matches sheet, for matches in the period
     period_mvps = matches_df.loc[matches_df["Match ID"].isin(period_df["Match ID"]), "MVP"]
@@ -972,9 +973,7 @@ def metrics_table(period_df, ratings):
     t["Goal share %"] = (t["Goals"] / team_goals.replace(0, np.nan) * 100).fillna(0)
     r = ratings.reindex(t.index)
     t["Impact"] = r["Impact"]
-    t["Strength"] = r["Strength"]
     t["Defender score"] = r["Defender"]
-    t["Midfielder score"] = r["Midfielder"]
     t["Forward score"] = r["Forward"]
     return t
 
@@ -998,42 +997,6 @@ def rank_text(metrics, pool, player, col, higher=True):
     v = vals[player]
     rank = int((vals > v).sum() + 1) if higher else int((vals < v).sum() + 1)
     return f"#{rank} of {len(vals)}"
-
-
-def percentile(pool_values, v):
-    s = pool_values.dropna()
-    if s.empty:
-        return np.nan
-    return 100 * ((s < v).sum() + 0.5 * (s == v).sum()) / len(s)
-
-
-def radar_figure(metrics, pool, player, axes, group_label):
-    labels, vals, raw = [], [], []
-    for col, label, higher in axes:
-        v = metrics.loc[player, col]
-        if pd.isna(v):
-            continue
-        sign = 1 if higher else -1
-        p = percentile(metrics.loc[pool, col] * sign, v * sign)
-        if pd.isna(p):
-            continue
-        labels.append(label)
-        vals.append(round(float(p), 0))
-        raw.append(float(v))
-    if len(labels) < 3:
-        return None
-    theta = labels + [labels[0]]
-    fig = go.Figure()
-    fig.add_trace(go.Scatterpolar(r=[50] * len(theta), theta=theta, name=f"Median of {group_label}",
-                                  mode="lines", line=dict(color=PS_GREY, dash="dot")))
-    fig.add_trace(go.Scatterpolar(r=vals + [vals[0]], theta=theta, name=player, fill="toself",
-                                  mode="lines+markers", line=dict(color=PS_ACCENT),
-                                  customdata=raw + [raw[0]],
-                                  hovertemplate="%{theta}<br>percentile %{r:.0f}<br>value %{customdata:.2f}<extra></extra>"))
-    fig.update_layout(polar=dict(radialaxis=dict(range=[0, 100], tickvals=[25, 50, 75, 100])),
-                      height=380, margin=dict(l=50, r=50, t=20, b=20),
-                      legend=dict(orientation="h", y=-0.1))
-    return fig
 
 
 def form_figure(log):
@@ -1185,9 +1148,9 @@ def show_card(col, label, value, sub=None):
 
 @fragment
 def render_player_stats():
-    st.subheader("Player Stats")
-    st.caption("Pick a player to see their record, form and profile. Strength, Impact and the position scores are "
-               "the All Time ones from the Team Generator; everything else follows the period you choose.")
+    st.subheader("Individual Stats")
+    st.caption("Pick a player to see their record and form. Impact and the Defender / Forward scores are the "
+               "All Time ones from the Team Generator; everything else follows the period you choose.")
 
     period = st.radio("Period", ["All Time", "2027 Season", "2026 Season"], horizontal=True, key="ps_period")
     period_df = {"All Time": lineups_df, "2027 Season": in_season(SEASON_2027),
@@ -1207,7 +1170,7 @@ def render_player_stats():
     log = player_log(period_df, player)
     me = metrics.loc[player]
 
-    # Position used for the spotlight and the radar
+    # Position used for the spotlight
     listed = list(positions_map.get(player, ()))
     letter_to_role = {r[0]: r for r in ROLES}
     assigned = letter_to_role.get(ratings.loc[player, "Position"]) if player in ratings.index else None
@@ -1231,16 +1194,15 @@ def render_player_stats():
     show_card(cols[3], "Goals", int(me["Goals"]), rank_text(metrics, everyone, player, "Goals") + " players")
     show_card(cols[4], "Assists", int(me["Assists"]), rank_text(metrics, everyone, player, "Assists") + " players")
     show_card(cols[5], "MVP awards", int(me["MVPs"]), rank_text(metrics, everyone, player, "MVPs") + " players")
-    cols = st.columns(6)
+    cols = st.columns(5)
     show_card(cols[0], "Average rating", "n/a" if pd.isna(me["Avg rating"]) else f"{me['Avg rating']:.2f}",
               f"{rated_n} rated game{'s' if rated_n != 1 else ''}")
     show_card(cols[1], "Goals + assists / game", f"{me['G+A/G']:.2f}",
               rank_text(metrics, pool, player, "G+A/G") + f" {group_label}")
     show_card(cols[2], "Own goals", int(me["Own Goals"]))
-    show_card(cols[3], "Strength (All Time)", "n/a" if pd.isna(me["Strength"]) else f"{me['Strength']:.1f}")
-    show_card(cols[4], "Position", role if role else "None listed",
+    show_card(cols[3], "Position", role if role else "None listed",
               ("Also: " + ", ".join(p for p in listed if p != role)) if len(listed) > 1 else None)
-    show_card(cols[5], "Attendance", f"{me['Matches'] / n_matches_period * 100:.0f}%",
+    show_card(cols[4], "Attendance", f"{me['Matches'] / n_matches_period * 100:.0f}%",
               f"{int(me['Matches'])} of {n_matches_period} matches")
     if len(pool) and player not in pool:
         st.caption(f"{player} has fewer than {REFERENCE_GAMES} games in this period, so comparisons and ranks "
@@ -1270,60 +1232,50 @@ def render_player_stats():
                    f"(period average {rated.mean():.2f}).")
     elif rated.empty:
         st.caption("No ratings recorded for this player in this period, so only goals and assists are shown.")
-    st.plotly_chart(form_figure(log), use_container_width=True, key=f"ps_form_{player}_{period}")
+    show_plot(form_figure(log), use_container_width=True, key=f"ps_form_{player}_{period}")
 
-    # ---- Profile (radar) and results ----
+    # ---- Results ----
+    st.markdown("#### Results")
     left, right = st.columns(2)
     with left:
-        st.markdown("#### Profile")
-        radar = radar_figure(metrics, pool, player, RADAR_AXES[role if role in RADAR_AXES else None], group_label)
-        if radar is None:
-            st.info("Not enough data to draw the profile yet.")
-        else:
-            st.plotly_chart(radar, use_container_width=True, key=f"ps_radar_{player}_{period}_{role}")
-            st.caption(f"Each axis is a percentile against {group_label} (50 = the middle one, 100 = best). "
-                       "Axes with no data for this player are left out.")
-    with right:
-        st.markdown("#### Results")
         pie = go.Figure(go.Pie(labels=["Won", "Drew", "Lost"],
                                values=[int(me["Won"]), int(me["Drew"]), int(me["Lost"])], hole=0.55, sort=False,
                                marker=dict(colors=[RESULT_COLOURS["W"], RESULT_COLOURS["D"], RESULT_COLOURS["L"]]),
                                textinfo="label+value"))
         pie.update_layout(height=260, margin=dict(l=10, r=10, t=10, b=10), showlegend=False,
                           annotations=[dict(text=f"{me['Win %']:.0f}%<br>wins", x=0.5, y=0.5, showarrow=False)])
-        st.plotly_chart(pie, use_container_width=True, key=f"ps_pie_{player}_{period}")
+        show_plot(pie, use_container_width=True, key=f"ps_pie_{player}_{period}")
+    with right:
         st.markdown("**Last 10 matches** (oldest to newest)")
         st.markdown(result_tiles(log["Result Letter"].tail(10)), unsafe_allow_html=True)
 
     # ---- Cumulative ----
     st.markdown("#### Cumulative goals and assists")
     metric = st.radio("Stat", ["Goals", "Assists"], horizontal=True, key="ps_cum_metric")
-    st.plotly_chart(cumulative_figure(period_df, log, metric, pool, player), use_container_width=True,
+    show_plot(cumulative_figure(period_df, log, metric, pool, player), use_container_width=True,
                     key=f"ps_cum_{player}_{period}_{metric}_{role}")
     st.caption(f"The dotted line is the average of {group_label}, drawn while at least half of them have played "
                "that many games.")
 
     # ---- Rating distribution ----
     st.markdown("#### Rating distribution")
-    compare = st.radio("Compare with", ["All other players", "Same position"], horizontal=True, key="ps_cmp")
-    others_df = period_df[period_df["Player Name"] != player]
-    if compare == "Same position" and role:
-        others_df = others_df[others_df["Player Name"].map(lambda p: role in positions_map.get(p, ()))]
-        compare_label = f"Other {ROLE_PLURAL[role]}"
-    else:
-        compare_label = "All other players"
-    others = pd.to_numeric(others_df["Evaluation"], errors="coerce").dropna()
+    # Grey curve: the ratings given to this player's teammates, in the matches he played (same match, same side)
+    teammate_rows = period_df.merge(log[["Match ID", "Team (A/B)"]], on=["Match ID", "Team (A/B)"])
+    teammate_rows = teammate_rows[teammate_rows["Player Name"] != player]
+    others = pd.to_numeric(teammate_rows["Evaluation"], errors="coerce").dropna()
+    compare_label = "His teammates"
     if rated.empty:
         st.info("No ratings recorded for this player in this period.")
     else:
         fig, smooth = rating_distribution_figure(log, others, player, compare_label)
-        st.plotly_chart(fig, use_container_width=True, key=f"ps_kde_{player}_{period}_{compare}_{role}")
+        show_plot(fig, use_container_width=True, key=f"ps_kde_{player}_{period}")
         if smooth:
-            st.caption(f"Smoothed with a fixed width of {RATING_BW} rating points so curves can be compared. "
-                       "Each tick at the bottom is one rated match.")
+            st.caption(f"Blue: {player}'s ratings. Grey: the ratings given to his teammates in the matches he played. "
+                       f"Smoothed with a fixed width of {RATING_BW} rating points. Each tick at the bottom is one rated match.")
         else:
             st.caption(f"Only {len(rated)} rating{'s' if len(rated) != 1 else ''} (a smooth curve needs "
-                       f"{MIN_RATED_KDE}+), so just the individual ratings are shown.")
+                       f"{MIN_RATED_KDE}+), so just the individual ratings are shown. Grey: the ratings given to his "
+                       "teammates in the matches he played.")
 
     # ---- Teammates and opponents ----
     st.markdown("#### Teammates and opponents")
@@ -1335,14 +1287,14 @@ def render_player_stats():
         if shown.empty:
             st.info(f"No teammate has played {MIN_TOGETHER}+ games with {player} yet.")
         else:
-            st.plotly_chart(pair_figure(shown, me["Win %"], "Win % with each teammate"),
+            show_plot(pair_figure(shown, me["Win %"], "Win % with each teammate"),
                             use_container_width=True, key=f"ps_mates_{player}_{period}")
     with right:
         shown = foes[foes["Games"] >= MIN_TOGETHER]
         if shown.empty:
             st.info(f"No opponent has been faced {MIN_TOGETHER}+ times yet.")
         else:
-            st.plotly_chart(pair_figure(shown, me["Win %"], "Win % against each opponent"),
+            show_plot(pair_figure(shown, me["Win %"], "Win % against each opponent"),
                             use_container_width=True, key=f"ps_foes_{player}_{period}")
     st.caption(f"Only players met at least {MIN_TOGETHER} times. Labels show wins-draws-losses. Green bars are above "
                "the player's own win %, red below.")
@@ -1372,7 +1324,7 @@ def render_player_stats():
 
     # ---- Attendance ----
     st.markdown("#### Attendance")
-    st.plotly_chart(attendance_figure(period_df, set(log["Match ID"])), use_container_width=True,
+    show_plot(attendance_figure(period_df, set(log["Match ID"])), use_container_width=True,
                     key=f"ps_att_{player}_{period}")
     st.caption("One bar per match in the period: blue = played, grey = missed.")
 
@@ -1389,11 +1341,11 @@ def render_player_stats():
         "Rating": log["Evaluation"],
         "MVP": np.where(log["MVP Award"], "MVP", ""),
     }).iloc[::-1]
-    st.dataframe(shown, hide_index=True, use_container_width=True)
+    render_table(shown, key=f"ps_log_{player}_{period}", height=table_height(len(shown)), numbered=False)
 
 
 # ---------------------------------------------------------------------------
-# Tabs: 2027 Season, 2026 Season, All Time, Player Stats, Team Generator
+# Tabs: 2027 Season, 2026 Season, All Time, Individual Stats, Team Generator
 # ---------------------------------------------------------------------------
 def fmt(d):
     return d.strftime("%d %B %Y").lstrip("0")
@@ -1405,7 +1357,7 @@ def in_season(season):
 
 
 tab_2027, tab_2026, tab_all, tab_players, tab_teams = st.tabs(
-    ["2027 Season", "2026 Season", "All Time", "Player Stats", "Team Generator"])
+    ["2027 Season", "2026 Season", "All Time", "Individual Stats", "Team Generator"])
 
 with tab_2027:
     render_period(
