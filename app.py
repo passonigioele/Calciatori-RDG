@@ -20,6 +20,7 @@ SEASON_2026 = (pd.Timestamp("2025-11-13"), pd.Timestamp("2026-11-12"))  # start,
 SEASON_2027 = (pd.Timestamp("2026-11-19"), pd.Timestamp("2027-11-18"))
 MIN_GAMES_SERIAL = 5  # "Serial Winners / Losers" need MORE than this many games
 MIN_GAMES_RATING = 5  # "Best Performers" needs MORE than this many games
+HIDDEN_FROM_INDIVIDUAL = {"Andreadb"}  # <-- new: players not shown anywhere in the Individual Stats tab
 
 st.set_page_config(page_title="Calciatori di Reading", layout="wide")
 st.title("CALCIATORI DI READING")
@@ -1166,6 +1167,7 @@ def render_player_stats():
     period = st.radio("Period", ["All Time", "2027 Season", "2026 Season"], horizontal=True, key="ps_period")
     period_df = {"All Time": lineups_df, "2027 Season": in_season(SEASON_2027),
                  "2026 Season": in_season(SEASON_2026)}[period]
+    period_df = period_df[~period_df["Player Name"].isin(HIDDEN_FROM_INDIVIDUAL)]   # <-- new: hide players in this tab
     if period_df.empty:
         st.info("No matches played in this period yet.")
         return
